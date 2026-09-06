@@ -3,8 +3,8 @@
   "configurations": [
     {
       "name": "unifi-analyzer",
-      "runtimeExecutable": ".venv/bin/uvicorn",
-      "runtimeArgs": ["analyzer.app:app", "--host", "127.0.0.1", "--port", "8077", "--reload"],
+      "runtimeExecutable": "bun",
+      "runtimeArgs": ["run.ts"],
       "port": 8077
     }
   ]
