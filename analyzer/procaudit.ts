@@ -21,16 +21,15 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-// The original depended on the optional `zstandard` package and degraded
-// gracefully when it was absent; here zstd support ships inside node:zlib, but
-// the namespace import keeps the same degrade path on a runtime without it.
-import * as zlib from "node:zlib";
 import { Parser } from "tar";
 import { isoUtc } from "./logutil.ts";
 import type { OffsetMap } from "./logutil.ts";
+import { zstdDecompressAll, zstdDecompressSync } from "./zstd.ts";
 
-const zstdDecompressSync: ((buf: Buffer) => Buffer) | undefined =
-  (zlib as any).zstdDecompressSync;
+// The bounded decompression machinery lived here first; it moved to zstd.ts
+// so memory.ts and cpu.ts share the same cap. Re-exported so existing
+// importers (the tests included) keep working unchanged.
+export { MAX_SNAPSHOT_DECOMPRESSED_BYTES, zstdDecompressAll } from "./zstd.ts";
 
 const SNAP_RE = /smemcap_(\d{8})_(\d{6})_/;
 const NAME_RE = /\((.*?)\)/s;
@@ -142,63 +141,6 @@ export const NOTABLE_PORTS: Record<string, string> = {
 // the text - TextDecoder eats it by default where Python's utf-8 codec
 // (unlike utf-8-sig) never does.
 const DECODER = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
-
-/** End offset of the zstd frame starting at `off`, or null when the frame (or
- * even its magic) runs past the end of the buffer. The caller hands such a
- * tail to the decompressor, which is silent on a truncated-but-plausible frame
- * and throws on definitive garbage - the same split the original's streaming
- * reader made. A non-frame magic also returns null for the same reason: the
- * decompressor's own "Unknown frame descriptor" is the ZstdError equivalent. */
-function zstdFrameEnd(buf: Buffer, off: number): number | null {
-  if (off + 4 > buf.length) return null;
-  const magic = buf.readUInt32LE(off);
-  if ((magic & 0xfffffff0) === 0x184d2a50) {
-    // skippable frame: 4-byte magic, 4-byte little-endian size, payload
-    if (off + 8 > buf.length) return null;
-    const end = off + 8 + buf.readUInt32LE(off + 4);
-    return end <= buf.length ? end : null;
-  }
-  if (magic !== 0xfd2fb528) return null;
-  let p = off + 4;
-  if (p >= buf.length) return null;
-  const fhd = buf[p]!; // frame header descriptor
-  p += 1;
-  const fcsFlag = fhd >> 6;
-  const singleSegment = (fhd & 0x20) !== 0;
-  if (!singleSegment) p += 1; // window descriptor
-  p += [0, 1, 2, 4][fhd & 0x03]!; // dictionary id
-  p += fcsFlag === 0 ? (singleSegment ? 1 : 0) : [0, 2, 4, 8][fcsFlag]!; // content size
-  while (true) { // blocks: 3-byte little-endian header, then payload
-    if (p + 3 > buf.length) return null;
-    const bh = buf[p]! | (buf[p + 1]! << 8) | (buf[p + 2]! << 16);
-    p += 3;
-    p += ((bh >> 1) & 3) === 1 ? 1 : bh >> 3; // an RLE block stores one byte
-    if (bh & 1) break; // last block
-  }
-  if (fhd & 0x04) p += 4; // content checksum
-  return p <= buf.length ? p : null;
-}
-
-/** Decompress every zstd frame in the buffer, the way the original's
- * streaming reader did: frames concatenate, a truncated final frame yields
- * what it can, and trailing garbage throws so the snapshot is skipped rather
- * than half-read. zstdDecompressSync alone stops silently after the first
- * frame, which would both hide appended frames and count a garbage-suffixed
- * snapshot the original refused. */
-function zstdDecompressAll(raw: Buffer): Buffer {
-  const parts: Buffer[] = [];
-  let off = 0;
-  while (off < raw.length) {
-    const end = zstdFrameEnd(raw, off);
-    if (end === null) {
-      parts.push(zstdDecompressSync!(raw.subarray(off)));
-      break;
-    }
-    parts.push(zstdDecompressSync!(raw.subarray(off, end)));
-    off = end;
-  }
-  return parts.length === 1 ? parts[0]! : Buffer.concat(parts);
-}
 
 // Python's whitespace differs from JS \s at the margins: \x1c-\x1f and \x85
 // are Python whitespace but not JS, U+FEFF the reverse. Field indexing in
@@ -583,6 +525,7 @@ export async function auditProcesses(
   // compare keys by identity, not structure.)
   const inventory = new Map<string, Rec>();
   let snapshotCount = 0;
+  let skippedSnapshots = 0;
   const aware = offsets !== null;
   // datetime.isoformat() parity: naive snapshot times render with no offset
   // suffix, offset-corrected ones as aware UTC with "+00:00". Snapshot stamps
@@ -597,6 +540,10 @@ export async function auditProcesses(
     try {
       procs = await readSnapshot(join(snapdir, name));
     } catch {
+      // unreadable file, corrupt zstd or tar, or a decompression-bomb cap
+      // hit: skip the snapshot, but say so in the report rather than letting
+      // it vanish silently from the history
+      skippedSnapshots += 1;
       continue;
     }
     snapshotCount += 1;
@@ -812,6 +759,7 @@ export async function auditProcesses(
     kernel_threads: processes.filter((e) => e.kernel_thread).length,
     unrecognized: processes.filter((e) => !e.known && !e.kernel_thread).length,
     snapshot_count: snapshotCount,
+    skipped_snapshots: skippedSnapshots,
     listening_sockets: sockets.length,
     orphan_sockets: orphanSockets.slice(0, 20).map((s) => ({
       proto: s.proto, addr: s.addr, port: s.port,

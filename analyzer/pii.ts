@@ -55,6 +55,53 @@ export const PRIVATE_IP_RE =
 export const LOCAL_DOMAIN_RE =
   /\.(?:local|lan|home|internal|arpa|localdomain|invalid|test|example)$/i;
 
+// Registries that hand out names under a two-level suffix, so the registrable
+// part of "news.bbc.co.uk" is "bbc.co.uk", not "co.uk". Taking the last two
+// labels there kept the organisation name out of the domain tally and, worse,
+// left it standing in the sanitised export. A full public-suffix list is
+// thousands of entries; these are the common two-level suffixes a home
+// network's logs actually resolve. The sanitiser uses the same list, so the
+// scan and the export agree on what the registrable part is.
+export const TWO_LEVEL_SUFFIXES: ReadonlySet<string> = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "net.uk",
+  "co.jp", "ne.jp", "or.jp", "ac.jp",
+  "com.au", "net.au", "org.au", "edu.au", "gov.au",
+  "co.nz", "net.nz", "org.nz",
+  "com.br", "net.br", "org.br",
+  "com.mx", "com.ar", "co.za", "org.za",
+  "com.cn", "net.cn", "org.cn", "com.tw", "com.hk", "com.sg",
+  "co.in", "net.in", "org.in", "co.kr", "or.kr",
+  "co.il", "org.il", "com.tr", "com.pl", "com.ru",
+]);
+
+/** The registrable tail of a name: the part a person or organisation actually
+ * registered, which is what replacement and aggregation should key on. Two
+ * labels normally, three when the last two are a public suffix like co.uk. */
+export function registrableDomain(value: string): string {
+  const parts = value.toLowerCase().replace(/\.+$/, "").split(".");
+  if (parts.length >= 3 && TWO_LEVEL_SUFFIXES.has(parts.slice(-2).join("."))) {
+    return parts.slice(-3).join(".");
+  }
+  return parts.length >= 2 ? parts.slice(-2).join(".") : value.toLowerCase();
+}
+
+// The textual shapes of an IPv6 address this scanner accepts: the full eight
+// colon-separated groups, or a "::" compression with at least two hex groups
+// in total. Kept deliberately strict, because almost everything in a log is
+// colon-separated: anything looser swallows hardware addresses (six two-hex
+// groups, no "::"), timestamps (11:57:25), and ordinary key:value fields.
+// None of those can match here — they have neither a "::" nor eight groups.
+const IPV6_SRC = [
+  "(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}",                                  // full form
+  "(?:[0-9a-f]{1,4}:){2,6}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5})?",   // a:b::(c…)
+  "[0-9a-f]{1,4}::[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5}",                 // a::b(:c…)
+  "::[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){1,6}",                              // ::a:b(:c…)
+].join("|");
+
+// Anchored form, for asking whether one whole token (a path component, say)
+// is an address on its own.
+export const IPV6_SHAPE_RE = new RegExp(`^(?:${IPV6_SRC})$`, "i");
+
 // Each entry is (severity, label, pattern). The patterns carry the /g flag
 // because they are only ever driven through String.matchAll (the finditer
 // equivalent), which works on a private copy and leaves lastIndex alone —
@@ -92,6 +139,15 @@ export const PATTERNS: Record<string, readonly [string, string, RegExp]> = {
     // the address is fine and must still match, as in the monitoring
     // command line "-B203.0.113.42-".
     /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.]|[A-Za-z])/g],
+  public_ipv6: [
+    "major", "Public IPv6 address",
+    // The same boundary trick as above: \b fails between a letter and a
+    // digit, so hex chars, ":" and "." are excluded on both sides instead.
+    // A trailing letter past the hex range means an identifier, and is
+    // rejected the way the IPv4 pattern rejects "5acc35d". The accepted
+    // shapes live in IPV6_SRC above, strict on purpose so that MACs,
+    // timestamps and ordinary colon-separated fields can never match.
+    new RegExp(`(?<![0-9a-f:.])(?:${IPV6_SRC})(?![0-9a-z:.])`, "gi")],
   domain: [
     "minor", "External domain / site",
     // Starts at a token boundary. Note a known limit: hyphens are legal in
@@ -186,17 +242,26 @@ export function maskIp(v: string): string {
   return `${a}.${b}.x.x`;
 }
 
+export function maskIpv6(v: string): string {
+  // The IPv4 mask keeps the first two octets; the first hextet is the
+  // equivalent amount of routing prefix here.
+  return `${v.toLowerCase().split(":")[0]}::x`;
+}
+
 export function maskMac(v: string): string {
   const p = v.toLowerCase().split(":");
   return `${p[0]}:${p[1]}:${p[2]}:xx:xx:xx`;
 }
 
 export function maskDomain(v: string): string {
-  const parts = v.toLowerCase().split(".");
-  if (parts.length <= 2) {
-    return v.toLowerCase();
+  // The registrable part is shown as-is (top_domains lists it anyway); only
+  // the subdomain in front of it is masked.
+  const vl = v.toLowerCase();
+  const reg = registrableDomain(vl);
+  if (vl === reg) {
+    return vl;
   }
-  return `${parts[0]!.slice(0, 1)}***.` + parts.slice(-2).join(".");
+  return `${vl.slice(0, 1)}***.` + reg;
 }
 
 export function isPublicIp(v: string): boolean {
@@ -218,6 +283,70 @@ export function isPublicIp(v: string): boolean {
     return false;
   }
   return !PRIVATE_IP_RE.test(v);
+}
+
+/** The eight hextet values of an address in any form IPV6_SRC accepts, or
+ * null when the text is not a single well-formed address (for instance a
+ * "::" alongside eight explicit groups). */
+function ipv6Hextets(v: string): number[] | null {
+  const s = v.toLowerCase();
+  const dc = s.indexOf("::");
+  let head: string[];
+  let tail: string[];
+  if (dc !== -1) {
+    if (s.indexOf("::", dc + 1) !== -1) {
+      return null; // at most one compression
+    }
+    head = dc === 0 ? [] : s.slice(0, dc).split(":");
+    tail = dc + 2 >= s.length ? [] : s.slice(dc + 2).split(":");
+  } else {
+    head = s.split(":");
+    tail = [];
+  }
+  const groups = head.length + tail.length;
+  if (dc === -1 ? groups !== 8 : groups > 7) {
+    return null;
+  }
+  const out: number[] = [];
+  for (const part of head) out.push(parseInt(part, 16));
+  for (let i = groups; i < 8; i++) out.push(0);
+  for (const part of tail) out.push(parseInt(part, 16));
+  return out.some((n) => Number.isNaN(n) || n > 0xffff) ? null : out;
+}
+
+export function isPublicIpv6(v: string): boolean {
+  const g = ipv6Hextets(v);
+  if (g === null) {
+    return false;
+  }
+  if (g.every((n) => n === 0)) {
+    return false; // unspecified ::, the 0.0.0.0 of IPv6
+  }
+  if (g.slice(0, 7).every((n) => n === 0) && g[7] === 1) {
+    return false; // loopback ::1
+  }
+  if ((g[0]! & 0xffc0) === 0xfe80) {
+    return false; // link-local fe80::/10, minted per segment, says nothing
+  }
+  if ((g[0]! & 0xfe00) === 0xfc00) {
+    return false; // unique local fc00::/7, this network's own 10.x equivalent
+  }
+  if ((g[0]! & 0xff00) === 0xff00) {
+    // Multicast ff00::/8. The well-known groups every IPv6 segment talks to
+    // (all-nodes ff02::1, mDNS ff02::fb, DHCPv6 ff02::1:2) are protocol
+    // constants that identify nobody — the IPv4 side excludes 224.0.0.251
+    // for the same reason — and rewriting them would corrupt the meaning of
+    // every MLD and neighbour-discovery line. The one exception is a
+    // solicited-node address ff02::1:ffxx:xxxx, whose low 24 bits are copied
+    // from the interface identifier it was derived for: that residue does
+    // identify a device, so it stays reportable and replaceable.
+    return g[0] === 0xff02 && g[1] === 0 && g[2] === 0 && g[3] === 0 &&
+      g[4] === 0 && g[5] === 1 && (g[6]! & 0xff00) === 0xff00;
+  }
+  if (g[0] === 0x2001 && g[1] === 0x0db8) {
+    return false; // documentation 2001:db8::/32 — the sanitiser's own stand-ins
+  }
+  return true;
 }
 
 export function looksBinary(path: string): boolean {
@@ -291,12 +420,19 @@ export function classify(
     }
     return [reveal ? v : maskIp(v), null];
   }
+  if (key === "public_ipv6") {
+    const v = m[0];
+    if (!isPublicIpv6(v)) {
+      return null;
+    }
+    return [reveal ? v : maskIpv6(v), null];
+  }
   if (key === "domain") {
     const v = m[0].toLowerCase();
     if (LOCAL_DOMAIN_RE.test(v) || v.length > 100) {
       return null;
     }
-    return [reveal ? v : maskDomain(v), v.split(".").slice(-2).join(".")];
+    return [reveal ? v : maskDomain(v), registrableDomain(v)];
   }
   if (key === "mac_address") {
     const v = m[0];
@@ -520,7 +656,11 @@ export async function scanBundle(
     rank[a.severity]! - rank[b.severity]! || b.distinct - a.distinct);
 
   return {
-    files: files.slice(0, 400),
+    // Every record, uncapped: the UI promises that all files render and that
+    // a search can reach any of them. An earlier cap here quietly broke that
+    // promise, and a cap the report does not state reads as "this is
+    // everything". A full report on a large bundle is a few MB, which is fine.
+    files,
     file_count: files.length,
     categories,
     top_domains: Object.entries(domains)

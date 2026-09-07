@@ -23,11 +23,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { PATTERNS, classify, scanBundle } from "../analyzer/pii.ts";
+import { PATTERNS, classify, registrableDomain, scanBundle } from "../analyzer/pii.ts";
 
 const SECRET = "sup3rSecretValue123";
 const EMAIL = "someone@example.com";
 const WAN_IP = "203.0.113.42";
+const WAN_IP6 = "2a00:1450:4009:80b::200e";
 
 function hits(key: string, line: string): string[] {
   const [, , rx] = PATTERNS[key]!;
@@ -75,6 +76,57 @@ describe("Finds what matters", () => {
   test("MAC address", () => {
     expect(hits("mac_address", "client 02:1a:2b:3c:4d:5e joined").length).toBeGreaterThan(0);
   });
+  test("public IPv6, compressed form", () => {
+    expect(hits("public_ipv6", `wan6 ${WAN_IP6} up`).length).toBeGreaterThan(0);
+  });
+  test("public IPv6, full eight-group form", () => {
+    expect(hits("public_ipv6", "peer 2606:4700:4700:0:0:0:0:1111 ok").length).toBeGreaterThan(0);
+  });
+});
+
+describe("IPv6 that is not public, or not an address at all", () => {
+  // The first three are local by definition; the fourth is the documentation
+  // range this tool's own stand-ins come from; the multicast groups are
+  // protocol constants every IPv6 segment talks to, the 224.0.0.251 of IPv6.
+  for (const [ip, why] of [
+    ["fe80::1", "link-local"],
+    ["fd12:3456:789a::1", "unique local"],
+    ["fc00::5", "unique local"],
+    ["2001:db8::7", "documentation"],
+    ["ff02::1", "all-nodes multicast"],
+    ["ff02::fb", "mDNS multicast"],
+    ["ff02::1:2", "DHCPv6 multicast"],
+    ["ff05::1:3", "site multicast"],
+    ["0:0:0:0:0:0:0:0", "unspecified"],
+  ]) {
+    test(`${ip} (${why}) not reported`, () => {
+      expect(hits("public_ipv6", `addr ${ip} x`)).toEqual([]);
+    });
+  }
+  test("solicited-node multicast still reported: it embeds device bits", () => {
+    // ff02::1:ffxx:xxxx copies the low 24 bits of the interface identifier
+    // it was derived for, which is the same residue the sanitiser replaces
+    // in the device's real addresses.
+    expect(hits("public_ipv6", "ndp solicit ff02::1:ff45:58aa sent").length)
+      .toBeGreaterThan(0);
+  });
+  // Logs are made of colon-separated text, so the shape is strict: a "::" or
+  // all eight groups. None of these carry either.
+  test("MAC address not swallowed", () => {
+    expect(hits("public_ipv6", "client 02:1a:2b:3c:4d:5e joined")).toEqual([]);
+  });
+  test("timestamp not swallowed", () => {
+    expect(hits("public_ipv6", "finished at 11:57:25 ok")).toEqual([]);
+  });
+  test("DHCP client-id (seven groups) not swallowed", () => {
+    expect(hits("public_ipv6", "id 01:02:1a:2b:3c:4d:5e lease")).toEqual([]);
+  });
+  test("ordinary colon-separated field not swallowed", () => {
+    expect(hits("public_ipv6", "dead:beef ratio")).toEqual([]);
+  });
+  test("masked sample keeps only the first hextet", () => {
+    expect(hits("public_ipv6", `wan6 ${WAN_IP6} up`)).toEqual(["2a00::x"]);
+  });
 });
 
 describe("Never leaks the value", () => {
@@ -82,6 +134,7 @@ describe("Never leaks the value", () => {
     ["credential_field", `"password": "${SECRET}"`, SECRET],
     ["email", `contact ${EMAIL} now`, EMAIL],
     ["public_ip", `wan ip ${WAN_IP} up`, WAN_IP],
+    ["public_ipv6", `wan6 ${WAN_IP6} up`, WAN_IP6],
     ["mac_address", "client 02:1a:2b:3c:4d:5e", "02:1a:2b:3c:4d:5e"],
     ["password_hash", "root:$6$saltsalt$hashhashhash:1", "saltsalt"],
   ];
@@ -171,6 +224,26 @@ describe("Known false positives stay suppressed", () => {
   });
 });
 
+describe("Registrable domains under two-level public suffixes", () => {
+  test("plain gTLD keeps two labels", () => {
+    expect(registrableDomain("mail.google.com")).toBe("google.com");
+  });
+  test("co.uk keeps the organisation label", () => {
+    expect(registrableDomain("news.bbc.co.uk")).toBe("bbc.co.uk");
+  });
+  test("the registrable domain itself is unchanged", () => {
+    expect(registrableDomain("bbc.co.uk")).toBe("bbc.co.uk");
+  });
+  test("top_domains aggregates the true registrable domain", () => {
+    // Aggregating "co.uk" would lump every British site into one row and
+    // lose which services the network talks to, which is that tab's job.
+    const line = "resolved news.bbc.co.uk ok";
+    const m = [...line.matchAll(PATTERNS["domain"]![2])][0]!;
+    const got = classify("domain", m, line)!;
+    expect(got[1]).toBe("bbc.co.uk");
+  });
+});
+
 describe("End-to-end over a small tree", () => {
   const root = mkdtempSync(join(tmpdir(), "pii-test-"));
   afterAll(() => {
@@ -180,7 +253,7 @@ describe("End-to-end over a small tree", () => {
   test("flags the right files without leaking any value", async () => {
     mkdirSync(join(root, "cfg"));
     writeFileSync(join(root, "cfg", "system.cfg"),
-      `password=${SECRET}\npsk=${SECRET}\nwan=${WAN_IP}\nadmin=${EMAIL}\n`);
+      `password=${SECRET}\npsk=${SECRET}\nwan=${WAN_IP}\nwan6=${WAN_IP6}\nadmin=${EMAIL}\n`);
     writeFileSync(join(root, "cfg", "server.key"),
       "-----BEGIN RSA PRIVATE KEY-----\nMIIEab\n-----END RSA PRIVATE KEY-----\n");
     writeFileSync(join(root, "clean.log"),
@@ -202,6 +275,8 @@ describe("End-to-end over a small tree", () => {
     expect(blob.includes(EMAIL)).toBe(false);
     // full report contains no raw WAN address
     expect(blob.includes(WAN_IP)).toBe(false);
+    // full report contains no raw IPv6 WAN address
+    expect(blob.includes(WAN_IP6)).toBe(false);
   });
 
   test("one repeated value must not read as many separate exposures", async () => {
@@ -213,5 +288,25 @@ describe("End-to-end over a small tree", () => {
     // distinct values counted separately and small
     expect(ipcat.distinct).toBeLessThan(ipcat.count);
     expect(ipcat.distinct).toBeLessThanOrEqual(2);
+  });
+});
+
+describe("Every flagged file is in the report", () => {
+  const root = mkdtempSync(join(tmpdir(), "pii-cap-test-"));
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("no silent cap on the files list", async () => {
+    // An earlier version returned the first 400 records while the README
+    // promised that every file renders; whichever address ranked 401st was
+    // unfindable. The list and the count must agree.
+    for (let i = 0; i < 410; i++) {
+      writeFileSync(join(root, `wan-${String(i).padStart(3, "0")}.cfg`),
+        `wan=${WAN_IP}\n`);
+    }
+    const res = await scanBundle(root);
+    expect(res.file_count).toBe(410);
+    expect(res.files.length).toBe(res.file_count);
   });
 });

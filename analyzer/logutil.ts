@@ -19,6 +19,7 @@ import { createReadStream } from "node:fs";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { createGunzip, createZstdDecompress } from "node:zlib";
+import { MAX_SNAPSHOT_DECOMPRESSED_BYTES } from "./zstd.ts";
 
 // Three timestamp dialects appear across one bundle and all three must parse,
 // or whole log families silently drop out of every time-based analysis:
@@ -30,12 +31,42 @@ export const TS_RE =
 
 const DAY_MS = 86_400_000;
 
-function byteStream(path: string): AsyncIterable<Uint8Array> {
+/** The zstd stream, re-yielded under a running byte cap - the streaming
+ * counterpart of zstd.ts's bounded one-shot decompression, sharing its 1 GiB
+ * default. zstd expands a few kilobytes of hostile input into terabytes, and
+ * without this a bomb rotation (worse, one with no newlines) grows openLog's
+ * buffers without bound. gzip needs no twin here only because its format
+ * caps expansion near 1032:1, so the compressed file itself must already be
+ * huge before its output can be. The throw is a plain Error carrying no zlib
+ * code: every log reader's existing catch treats it like any other unreadable
+ * rotation (skipped, analysis continues), and gclog's ZSTD_error_*
+ * crash-parity check cannot mistake it for a data error. */
+async function* boundedZstd(
+  stream: AsyncIterable<Uint8Array>,
+  maxBytes: number,
+  path: string,
+): AsyncGenerator<Uint8Array> {
+  let total = 0;
+  for await (const chunk of stream) {
+    total += chunk.byteLength;
+    if (total > maxBytes) {
+      throw new Error(
+        `${path}: decompressed size exceeds the ${maxBytes}-byte cap`);
+    }
+    yield chunk;
+  }
+}
+
+function byteStream(path: string, maxZstdBytes: number): AsyncIterable<Uint8Array> {
   // The stream is only created when iteration starts, so open errors surface
   // where callers already expect read errors.
   const raw = createReadStream(path);
   if (path.endsWith(".gz")) return raw.pipe(createGunzip()) as AsyncIterable<Uint8Array>;
-  if (path.endsWith(".zst")) return raw.pipe(createZstdDecompress()) as AsyncIterable<Uint8Array>;
+  if (path.endsWith(".zst")) {
+    return boundedZstd(
+      raw.pipe(createZstdDecompress()) as AsyncIterable<Uint8Array>,
+      maxZstdBytes, path);
+  }
   return raw as unknown as AsyncIterable<Uint8Array>;
 }
 
@@ -47,8 +78,15 @@ function byteStream(path: string): AsyncIterable<Uint8Array> {
  * bytes replaced, never left to the platform: a UniFi device writes UTF-8,
  * and reading the same log differently through gzip and as a plain file made
  * a rotation and the live log it came from disagree about their own contents.
+ *
+ * `maxZstdBytes` bounds a .zst log's decompressed size (see boundedZstd);
+ * production callers use the default cap, and the parameter exists so tests
+ * can hit the cap without a real 1 GiB payload.
  */
-export async function* openLog(path: string): AsyncGenerator<string> {
+export async function* openLog(
+  path: string,
+  maxZstdBytes: number = MAX_SNAPSHOT_DECOMPRESSED_BYTES,
+): AsyncGenerator<string> {
   const decoder = new TextDecoder("utf-8", { fatal: false });
   let buf = "";
   const out: string[] = [];
@@ -70,7 +108,7 @@ export async function* openLog(path: string): AsyncGenerator<string> {
     }
     buf = buf.slice(start);
   };
-  for await (const chunk of byteStream(path)) {
+  for await (const chunk of byteStream(path, maxZstdBytes)) {
     buf += decoder.decode(chunk, { stream: true });
     split(false);
     if (out.length) {

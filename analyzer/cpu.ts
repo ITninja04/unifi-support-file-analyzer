@@ -23,9 +23,9 @@
  */
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { zstdDecompressSync } from "node:zlib";
 
 import { OffsetMap, isoUtc } from "./logutil.ts";
+import { zstdDecompressAll, zstdDecompressSync } from "./zstd.ts";
 
 export const SNAP_RE = /smemcap_(\d{8})_(\d{6})_/;
 export const NAME_RE = /\((.*?)\)/s;
@@ -355,9 +355,13 @@ type Proc = readonly [label: string, cpuTicks: number, threads: number];
 
 /** {(pid, starttime): (name, cpu_ticks, threads)} for one snapshot.
  * The composite key is carried as the string "pid:starttime".
+ *
+ * Decompression is bounded by the shared snapshot cap: a snapshot expanding
+ * past it throws from zstdDecompressAll, and the caller's per-snapshot catch
+ * skips it the same way it skips a corrupt zstd or tar.
  */
 function _readSnapshot(path: string): Map<string, Proc> {
-  const raw = zstdDecompressSync(readFileSync(path));
+  const raw = zstdDecompressAll(readFileSync(path));
   const procs = new Map<string, Proc>();
   const members = _tarMembers(raw);
   // ignoreBOM: bytes.decode() keeps a leading U+FEFF; TextDecoder's default

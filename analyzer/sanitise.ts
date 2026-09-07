@@ -32,15 +32,17 @@ import * as tar from "tar";
 import { EXPORTS_DIR, bundleRoot } from "./bundle.ts";
 import { mapFiles } from "./parallel.ts";
 import {
-  BOILERPLATE_CONTEXT, EMPTY_VALUES, EXPRESSION_VALUE, PATTERNS, SKIP_PARTS,
-  SKIP_SUFFIXES, SOURCE_FILE_SUFFIX, SYSTEMD_STATUS, SYSTEMD_UNIT_SUFFIX,
-  isPublicIp, looksBinary,
+  BOILERPLATE_CONTEXT, EMPTY_VALUES, EXPRESSION_VALUE, IPV6_SHAPE_RE, PATTERNS,
+  SKIP_PARTS, SKIP_SUFFIXES, SOURCE_FILE_SUFFIX, SYSTEMD_STATUS,
+  SYSTEMD_UNIT_SUFFIX, isPublicIp, isPublicIpv6, looksBinary, registrableDomain,
 } from "./pii.ts";
 import { registerTask } from "./tasks.ts";
+import { MAX_SNAPSHOT_DECOMPRESSED_BYTES } from "./zstd.ts";
 
 // Ranges set aside by standards bodies for documentation and examples, so a
 // replacement can never be confused with, or routed to, something real.
 export const DOC_IPV4_PREFIX = "203.0.113.";          // RFC 5737 TEST-NET-3
+export const DOC_IPV6_PREFIX = "2001:db8::";          // RFC 3849 documentation prefix
 export const DOC_MAC_PREFIX = "00:00:5e:00:53:";      // RFC 7042 documentation range
 export const DOC_DOMAIN_SUFFIX = ".invalid";          // RFC 2606
 export const DOC_EMAIL_DOMAIN = "example.invalid";
@@ -49,7 +51,7 @@ export const REDACTED = "[removed by sanitiser]";
 
 // Which categories are replaced consistently, and which are simply removed.
 export const PSEUDONYMISE: readonly string[] = [
-  "public_ip", "mac_address", "email", "domain", "hostname",
+  "public_ip", "public_ipv6", "mac_address", "email", "domain", "hostname",
 ];
 export const REMOVE: readonly string[] = [
   "credential_field", "password_hash", "jwt", "totp_seed",
@@ -158,7 +160,8 @@ export class Mapper {
     // the default too, so keep that truthiness rather than a null check.
     this.maps = tables && Object.keys(tables).length
       ? tables
-      : { public_ip: {}, mac_address: {}, email: {}, domain: {}, hostname: {} };
+      : { public_ip: {}, public_ipv6: {}, mac_address: {},
+          email: {}, domain: {}, hostname: {} };
   }
 
   /** Assign stand-ins to every distinct value, in a stable order. */
@@ -183,7 +186,8 @@ export class Mapper {
       }
       maps[kind] = table;
     }
-    for (const kind of ["public_ip", "mac_address", "email", "domain", "hostname"]) {
+    for (const kind of ["public_ip", "public_ipv6", "mac_address",
+                        "email", "domain", "hostname"]) {
       maps[kind] ??= {};
     }
     return new Mapper(maps);
@@ -191,6 +195,10 @@ export class Mapper {
 
   publicIp(v: string): string {
     return this.maps["public_ip"]![v.toLowerCase()] ?? v;
+  }
+
+  publicIpv6(v: string): string {
+    return this.maps["public_ipv6"]![v.toLowerCase()] ?? v;
   }
 
   mac(v: string): string {
@@ -229,11 +237,32 @@ function makeStandin(kind: string, n: number): string {
     const i = n - blocks.length * 254;
     return `198.18.${Math.floor(i / 254) % 256}.${(i % 254) + 1}`;
   }
+  if (kind === "public_ipv6") {
+    // RFC 3849's 2001:db8::/32 exists for exactly this, and its 2^96 host
+    // addresses cannot run out: the counter simply becomes the low hextets.
+    if (n <= 0xffff) {
+      return `${DOC_IPV6_PREFIX}${n.toString(16)}`;
+    }
+    return `${DOC_IPV6_PREFIX}${(n >>> 16).toString(16)}:` +
+      `${(n & 0xffff).toString(16).padStart(4, "0")}`;
+  }
   if (kind === "mac_address") {
-    // RFC 7042 documentation range, extended through the low bytes.
-    const hi = ((n >> 8) & 0xff).toString(16).padStart(2, "0");
-    const lo = (n & 0xff).toString(16).padStart(2, "0");
-    return `00:00:5e:00:${hi}:${lo}`;
+    // The RFC 7042 documentation block 00:00:5e:00:53:00–ff holds exactly
+    // 256 addresses, so the first 256 distinct values land there. Beyond
+    // that, stand-ins come from 06:00:53:xx:xx:xx: the second-lowest bit of
+    // the first byte marks a locally-administered address, which no
+    // factory-assigned interface can carry, so overflow stand-ins can never
+    // collide with real hardware either. (An earlier version drifted out of
+    // the documentation block from the very first value, landing in the live
+    // IANA 00:00:5e block — VRRP's virtual-MAC range included.)
+    if (n <= 256) {
+      return `${DOC_MAC_PREFIX}${(n - 1).toString(16).padStart(2, "0")}`;
+    }
+    const i = n - 257;
+    const b3 = ((i >> 16) & 0xff).toString(16).padStart(2, "0");
+    const b4 = ((i >> 8) & 0xff).toString(16).padStart(2, "0");
+    const b5 = (i & 0xff).toString(16).padStart(2, "0");
+    return `06:00:53:${b3}:${b4}:${b5}`;
   }
   if (kind === "email") {
     return `person${n}@${DOC_EMAIL_DOMAIN}`;
@@ -244,18 +273,12 @@ function makeStandin(kind: string, n: number): string {
   return `domain${n}${DOC_DOMAIN_SUFFIX}`;
 }
 
-/** The last two labels of a name, which is the part worth replacing.
- *
- * The pattern that finds names will happily swallow a whole hyphenated
- * identifier around one, as in the monitor name
- * "gre1-mon1-198.51.100.7-ping.ui.com". Keying on the full match makes the
- * table depend on text that earlier passes have already rewritten; keying on
- * the registrable part does not.
- */
-function registrable(value: string): string {
-  const parts = value.toLowerCase().replace(/\.+$/, "").split(".");
-  return parts.length >= 2 ? parts.slice(-2).join(".") : value.toLowerCase();
-}
+// Names are keyed on their registrable part (pii.registrableDomain, shared so
+// the scan and this export agree on what that is), not on the full match. The
+// pattern that finds names will happily swallow a whole hyphenated identifier
+// around one, as in the monitor name "gre1-mon1-198.51.100.7-ping.ui.com",
+// and keying on the full match would make the table depend on text that
+// earlier passes have already rewritten.
 
 /** Whether this file's contents can be cleaned.
  *
@@ -332,8 +355,20 @@ function zstdFrameEnd(buf: Buffer, o: number): number {
   return o;
 }
 
-function zstdDecompressAll(buf: Buffer): Buffer {
+/** `maxBytes` caps the total decompressed size, the same way the snapshot
+ * readers' shared zstd.ts helper does: each frame's decompression is bounded
+ * with maxOutputLength and the running total is checked as frames accumulate,
+ * so even a single bomb frame cannot materialize past the cap. Both overrun
+ * throws (the decompressor's own RangeError and the total-check Error below)
+ * carry none of the zlib codes failsWholeExport treats as fatal, so an
+ * over-cap member fails open into the existing unreadable path: omitted from
+ * the export and reported, never buffered and never fatal to the export. */
+function zstdDecompressAll(
+  buf: Buffer,
+  maxBytes: number = MAX_SNAPSHOT_DECOMPRESSED_BYTES,
+): Buffer {
   const parts: Buffer[] = [];
+  let total = 0;
   let o = 0;
   while (o < buf.length) {
     if (buf.length - o < 4) {
@@ -352,7 +387,16 @@ function zstdDecompressAll(buf: Buffer): Buffer {
       throw new Error("zstd decompress error: Unknown frame descriptor");
     }
     const end = zstdFrameEnd(buf, o);
-    parts.push(zstdDecompressSync(buf.subarray(o, Math.min(end, buf.length))));
+    // One byte past the remaining budget is allowed through: enough for the
+    // total check below to see the overrun, never enough to buffer the bomb.
+    const part = zstdDecompressSync(buf.subarray(o, Math.min(end, buf.length)), {
+      maxOutputLength: maxBytes - total + 1,
+    });
+    total += part.length;
+    if (total > maxBytes) {
+      throw new Error(`zstd decompress error: decompressed size exceeds the ${maxBytes}-byte cap`);
+    }
+    parts.push(part);
     if (end > buf.length) break;              // final frame cut short
     o = end;
   }
@@ -367,12 +411,12 @@ function zstdDecompressAll(buf: Buffer): Buffer {
  * before any pattern sees them; the compressed branches decode raw bytes and
  * keep their terminators, and that asymmetry is preserved.
  */
-function readAny(path: string): string {
+function readAny(path: string, maxZstdBytes?: number): string {
   if (path.endsWith(".gz")) {
     return DECODER.decode(gunzipSync(readFileSync(path)));
   }
   if (path.endsWith(".zst")) {
-    return DECODER.decode(zstdDecompressAll(readFileSync(path)));
+    return DECODER.decode(zstdDecompressAll(readFileSync(path), maxZstdBytes));
   }
   return DECODER.decode(readFileSync(path)).replace(/\r\n|\r/g, "\n");
 }
@@ -447,11 +491,14 @@ function copy2(src: string, dst: string): void {
 }
 
 /** First pass: every distinct value this file contains that will be
- * replaced. Runs in a worker. */
-export function collectOne(task: [string, string, string[]]): Record<string, string[]> {
-  const [srcStr, rel, keep] = task;
+ * replaced. Runs in a worker. The optional trailing element caps a .zst
+ * member's decompressed size; absent, the production default applies. */
+export function collectOne(
+  task: [string, string, string[]] | [string, string, string[], number],
+): Record<string, string[]> {
+  const [srcStr, rel, keep, maxZstdBytes] = task;
   const found: Record<string, Set<string>> = {
-    public_ip: new Set(), mac_address: new Set(),
+    public_ip: new Set(), public_ipv6: new Set(), mac_address: new Set(),
     email: new Set(), domain: new Set(),
   };
   const empty = (): Record<string, string[]> =>
@@ -461,7 +508,7 @@ export function collectOne(task: [string, string, string[]]): Record<string, str
   }
   let text: string;
   try {
-    text = readAny(srcStr);
+    text = readAny(srcStr, maxZstdBytes);
   } catch (e) {
     if (failsWholeExport(e)) throw e;
     return empty();
@@ -472,6 +519,13 @@ export function collectOne(task: [string, string, string[]]): Record<string, str
       for (const m of line.matchAll(PATTERNS["public_ip"]![2])) {
         if (isPublicIp(m[0]!)) {
           found["public_ip"]!.add(m[0]!.toLowerCase());
+        }
+      }
+    }
+    if (!keep.includes("public_ipv6")) {
+      for (const m of line.matchAll(PATTERNS["public_ipv6"]![2])) {
+        if (isPublicIpv6(m[0]!)) {
+          found["public_ipv6"]!.add(m[0]!.toLowerCase());
         }
       }
     }
@@ -497,7 +551,7 @@ export function collectOne(task: [string, string, string[]]): Record<string, str
     }
     if (!keep.includes("domain")) {
       for (const m of line.matchAll(PATTERNS["domain"]![2])) {
-        found["domain"]!.add(registrable(m[0]!));
+        found["domain"]!.add(registrableDomain(m[0]!));
       }
     }
   }
@@ -581,6 +635,16 @@ function redactLine(
     line = nw;
   }
 
+  if (!keep.includes("public_ipv6")) {
+    const ip6 = (m: RegExpMatchArray): string => {
+      const v = m[0]!;
+      return isPublicIpv6(v) ? mapper.publicIpv6(v) : v;
+    };
+    const nw = reSub(PATTERNS["public_ipv6"]![2], ip6, line);
+    changed ||= nw !== line;
+    line = nw;
+  }
+
   if (!keep.includes("mac_address")) {
     const nw = reSub(PATTERNS["mac_address"]![2], (m) => mapper.mac(m[0]!), line);
     changed ||= nw !== line;
@@ -590,7 +654,7 @@ function redactLine(
   if (!keep.includes("domain")) {
     const dom = (m: RegExpMatchArray): string => {
       const v = m[0]!;
-      const reg = registrable(v);
+      const reg = registrableDomain(v);
       const fake = mapper.domain(reg);
       if (fake === reg) {
         return v;
@@ -650,28 +714,39 @@ function buildExtras(tables: Tables, hostnames: readonly string[]): Extras {
   return { mac_alt: macAlt, hostname_re: hostRe };
 }
 
-/** Second pass: rewrite one file using the shared table. Runs in a worker. */
+/** Second pass: rewrite one file using the shared table. Runs in a worker.
+ * The optional trailing element caps a .zst member's decompressed size;
+ * absent, the production default applies. */
 export function sanitiseFile(
-  task: [string, string, string, string[], Tables, string[]],
+  task:
+    | [string, string, string, string[], Tables, string[]]
+    | [string, string, string, string[], Tables, string[], number],
 ): Record<string, any> {
-  const [srcStr, dstStr, rel, keep, tables, hostnames] = task;
-  mkdirSync(dirname(dstStr), { recursive: true });
+  const [srcStr, dstStr, rel, keep, tables, hostnames, maxZstdBytes] = task;
 
-  // Binary and compressed members are copied untouched. The scanner never
-  // looked inside them, so this must not claim to have cleaned them.
+  // Binary members are copied untouched. The scanner never looked inside
+  // them, so this must not claim to have cleaned them — and the report names
+  // every one of them, so "safe to send" states its limits.
   if (!isTextFile(srcStr, rel)) {
+    mkdirSync(dirname(dstStr), { recursive: true });
     copy2(srcStr, dstStr);
     return { rel, copied: true, changed: false };
   }
 
   let text: string;
   try {
-    text = readAny(srcStr);
+    text = readAny(srcStr, maxZstdBytes);
   } catch (e) {
     if (failsWholeExport(e)) throw e;
-    copy2(srcStr, dstStr);
-    return { rel, copied: true, changed: false };
+    // A file that cannot be read cannot be cleaned, and a cleaned copy must
+    // never quietly contain a raw one: the member is left out of the export
+    // entirely and named in the report. An earlier version copied it through
+    // verbatim here, which meant a corrupt .gz rotation — one of exactly the
+    // files that carry addresses and hostnames — sailed into the "safe" copy
+    // untouched, visible only as an aggregate count.
+    return { rel, copied: false, changed: false, unreadable: true };
   }
+  mkdirSync(dirname(dstStr), { recursive: true });
 
   const mapper = new Mapper(tables);
   const extras = buildExtras(tables, hostnames);
@@ -738,6 +813,118 @@ export function macVariants(mac: string): { colon: string; dash: string; bare: s
   return { colon: mac, dash: mac.replaceAll(":", "-"), bare };
 }
 
+// A path can name a device as surely as a log line does: UniFi writes
+// autobackup and per-device directories named after the hardware address,
+// usually in the dash spelling. Cleaning the file contents while the
+// directory above them still spells out the real address would undo the work,
+// so path components go through the same table the contents do. A component
+// has to match on its own — whole-component address shapes, or a device name
+// already learned from the lease table — because a filename offers none of
+// the context the line-level guards rely on.
+const COMPONENT_MAC_COLON = /^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
+const COMPONENT_MAC_DASH = /^(?:[0-9a-f]{2}-){5}[0-9a-f]{2}$/i;
+const COMPONENT_MAC_BARE = /^[0-9a-f]{12}$/i;
+const COMPONENT_IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+/** Every spelling of every known hardware address that a path component can
+ * carry — colon, dash and bare, in both cases — each mapped to the same
+ * spelling of its stand-in. Keyed on known values only: inside a longer name
+ * a shape alone proves nothing, but a value the table already holds is the
+ * very identifier the content pass replaced, and leaving it in the name
+ * would hand it straight back. */
+function macSpellings(tables: Tables): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [real, fake] of Object.entries(tables["mac_address"] ?? {})) {
+    const rv = macVariants(real);
+    const fv = macVariants(fake);
+    for (const sp of ["colon", "dash", "bare"] as const) {
+      out[rv[sp]] = fv[sp];
+      out[rv[sp].toUpperCase()] = fv[sp];
+    }
+  }
+  return out;
+}
+
+/** Values that a path component names on its own, added to the collection so
+ * they get stand-ins even when no file content mentions them. */
+function collectPathComponent(
+  comp: string,
+  collected: Record<string, Set<string>>,
+  keep: readonly string[],
+): void {
+  if (!keep.includes("mac_address")) {
+    if (COMPONENT_MAC_COLON.test(comp)) {
+      collected["mac_address"]!.add(comp.toLowerCase());
+    } else if (COMPONENT_MAC_DASH.test(comp)) {
+      collected["mac_address"]!.add(comp.toLowerCase().replaceAll("-", ":"));
+    }
+  }
+  if (!keep.includes("public_ip") && COMPONENT_IPV4.test(comp) && isPublicIp(comp)) {
+    collected["public_ip"]!.add(comp);
+  }
+  if (!keep.includes("public_ipv6") && IPV6_SHAPE_RE.test(comp) && isPublicIpv6(comp)) {
+    collected["public_ipv6"]!.add(comp.toLowerCase());
+  }
+}
+
+/** One output path component: the stand-in spelling where the component is a
+ * mapped address or device name, the component untouched otherwise. Using the
+ * same table as the contents means a renamed directory still correlates with
+ * every log line that mentions the device. */
+function renameComponent(
+  comp: string,
+  mapper: Mapper,
+  keep: readonly string[],
+  macSub: Record<string, string>,
+): string {
+  if (!keep.includes("mac_address")) {
+    if (COMPONENT_MAC_COLON.test(comp)) {
+      return mapper.mac(comp);
+    }
+    if (COMPONENT_MAC_DASH.test(comp)) {
+      const colon = comp.toLowerCase().replaceAll("-", ":");
+      const fake = mapper.mac(colon);
+      // the directory keeps its dash spelling, as the real one had
+      return fake === colon ? comp : macVariants(fake).dash;
+    }
+    if (COMPONENT_MAC_BARE.test(comp)) {
+      // Twelve bare hex characters could as easily be a hash or a short
+      // commit id, so the bare spelling never earns a mapping by shape
+      // (collectPathComponent skips it too). But when the address is already
+      // known — from file content, or from a colon or dash spelling
+      // elsewhere — a bare-named directory left real would undo exactly the
+      // replacement the content pass made.
+      const colon = comp.toLowerCase().match(/../g)!.join(":");
+      const fake = mapper.mac(colon);
+      if (fake !== colon) {
+        return macVariants(fake).bare;
+      }
+    }
+    // Known addresses buried inside a longer name ("cfg-78-45-58-aa-bb-cc.
+    // json") are replaced by value, the way the content pass replaces the
+    // dash and bare spellings inside log lines.
+    let sub = comp;
+    for (const [real, fake] of Object.entries(macSub)) {
+      if (sub.includes(real)) {
+        sub = sub.replaceAll(real, fake);
+      }
+    }
+    if (sub !== comp) {
+      return sub;
+    }
+  }
+  if (!keep.includes("public_ip") && COMPONENT_IPV4.test(comp)) {
+    return mapper.publicIp(comp); // private addresses have no mapping and stay
+  }
+  if (!keep.includes("public_ipv6") && IPV6_SHAPE_RE.test(comp)) {
+    return mapper.publicIpv6(comp);
+  }
+  if (!keep.includes("hostname")) {
+    return mapper.hostname(comp); // unknown names miss the table and stay
+  }
+  return comp;
+}
+
 /** Every file under root, in Python's sorted(Path) order: component by
  * component, so "a/b" sorts before "a.txt" — a shorter matching prefix wins.
  * The stand-in numbering and the report both descend from this order, so the
@@ -786,12 +973,18 @@ function rglobFiles(root: string): { path: string; parts: string[] }[] {
  *
  * keep: category keys to leave untouched, for the case where a support
  * engineer genuinely needs one of them.
+ *
+ * maxZstdBytes: cap on any one .zst member's decompressed size. Production
+ * callers use the default; the parameter exists so tests can exercise the
+ * cap without a real 1 GiB payload. An over-cap member takes the unreadable
+ * path: omitted from the export and reported by name.
  */
 export async function sanitiseBundle(
   root: string,
   outDir: string,
   keep: readonly string[] = [],
   workers?: number | null,
+  maxZstdBytes: number = MAX_SNAPSHOT_DECOMPRESSED_BYTES,
 ): Promise<Record<string, any>> {
   if (existsSync(outDir)) {
     // shutil.rmtree refused anything that was not a real directory, failing
@@ -812,10 +1005,10 @@ export async function sanitiseBundle(
 
   // Pass one: learn every distinct value, so stand-ins can be allocated once.
   const collected: Record<string, Set<string>> = {
-    public_ip: new Set(), mac_address: new Set(),
+    public_ip: new Set(), public_ipv6: new Set(), mac_address: new Set(),
     email: new Set(), domain: new Set(),
   };
-  const passOne = files.map((f, i) => [f.path, rels[i]!, keepList]);
+  const passOne = files.map((f, i) => [f.path, rels[i]!, keepList, maxZstdBytes]);
   for (const part of await mapFiles("sanitise.collect_one", passOne, workers)) {
     for (const [kind, values] of Object.entries(part as Record<string, string[]>)) {
       for (const v of values) {
@@ -831,19 +1024,53 @@ export async function sanitiseBundle(
   } else {
     collected["hostname"] = new Set();
   }
+
+  // Addresses the tree itself spells out — a directory named after a
+  // hardware address, say — join the collection, so they get stand-ins even
+  // when no file content mentions them.
+  for (const rel of rels) {
+    for (const comp of rel.split("/")) {
+      collectPathComponent(comp, collected, keepList);
+    }
+  }
+
   const mapper = Mapper.fromValues(collected);
   const hostnames = [...collected["hostname"]!].sort();
 
+  // Output paths are cleaned with the same table as the contents, so a
+  // renamed directory still correlates with every log line about the device.
+  const macSub = macSpellings(mapper.maps);
+  const outRels = rels.map((rel) =>
+    rel.split("/").map((c) => renameComponent(c, mapper, keepList, macSub)).join("/"));
+
   // Pass two: rewrite, every worker using the same table.
   const tasks = files.map((f, i) =>
-    [f.path, join(outDir, rels[i]!), rels[i]!, keepList, mapper.maps, hostnames]);
+    [f.path, join(outDir, outRels[i]!), rels[i]!, keepList, mapper.maps, hostnames,
+     maxZstdBytes]);
   const results = await mapFiles("sanitise.sanitise_file", tasks, workers);
+
+  // The three lists below are complete, with no cap: a report on the limits
+  // of a "safe to send" copy is worthless if it has quiet limits of its own.
+  const copiedVerbatim = results
+    .filter((r: any) => r.copied).map((r: any) => r.rel as string);
+  const unreadable = results
+    .filter((r: any) => r.unreadable).map((r: any) => r.rel as string);
+  // Renames record where a member actually landed, keyed old -> new, so a
+  // member left out as unreadable is not listed as renamed.
+  const unreadableSet = new Set(unreadable);
+  const renamedPaths = rels
+    .map((rel, i) => [rel, outRels[i]!] as [string, string])
+    .filter(([oldRel, newRel]) => oldRel !== newRel && !unreadableSet.has(oldRel));
 
   return {
     out_dir: outDir,
     files: files.length,
     rewritten: results.filter((r: any) => r.changed).length,
-    copied_unchanged: results.filter((r: any) => r.copied).length,
+    copied_unchanged: copiedVerbatim.length,
+    copied_verbatim: copiedVerbatim,
+    unreadable,
+    unreadable_count: unreadable.length,
+    renamed_paths: renamedPaths,
     replacements: mapper.counts(),
     kept: [...keepList],
   };

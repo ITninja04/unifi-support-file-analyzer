@@ -371,16 +371,38 @@ character, and only an isolated discontinuity is reported.
 address became XXXXXX the file would be safe and useless, because following one
 device through a log is most of what diagnosis is. Each distinct value instead gets
 its own stand-in, reused everywhere it appears, drawn from ranges standards bodies
-reserve for documentation (RFC 5737 for addresses, RFC 7042 for hardware addresses,
-`.invalid` for names) so nothing can be mistaken for real or routed to. Passwords,
-keys and tokens are simply removed, since correlating one occurrence of a password
-with another has no value. Private addresses such as 10.x and 192.168.x are left
-alone: they reveal nothing and the logs stop making sense without them.
+reserve for documentation (RFC 5737 for IPv4 addresses, RFC 3849's 2001:db8::/32
+for IPv6, RFC 7042's 00:00:5e:00:53:00–ff block for the first 256 hardware
+addresses, with larger networks overflowing into locally-administered
+06:00:53:xx:xx:xx, which no factory-assigned interface can carry, and `.invalid`
+for names) so nothing can be mistaken for real or routed to. Public IPv6 addresses
+get the same treatment as IPv4, in both the scan and the export; the pattern is
+deliberately strict about shape, because a log is made of colon-separated text and
+a loose one swallows hardware addresses and timestamps. Domains are replaced at
+their registrable part, and a shared list of two-level public suffixes means
+`news.bbc.co.uk` gives up `bbc.co.uk` rather than shipping the organisation name
+under a replaced `co.uk`. Passwords, keys and tokens are simply removed, since
+correlating one occurrence of a password with another has no value. Private
+addresses such as 10.x and 192.168.x are left alone: they reveal nothing and the
+logs stop making sense without them.
 
 The mapping is built in one pass before anything is rewritten. Letting each worker
 invent its own stand-ins would break the guarantee that matters, one real value
 appearing as one stand-in everywhere, and would let two real values collide onto one
 stand-in, silently merging two machines into one.
+
+File and directory names go through the same table as the contents. UniFi names
+per-device directories after the hardware address, usually with dashes, and a
+cleaned log sitting under a directory that still spells out the real address would
+undo the work; known addresses are replaced in names whatever their spelling
+(colons, dashes, bare hex, either case), and every rename is listed in the report.
+
+Not everything can be cleaned, and the report says so rather than implying
+otherwise. Binary members, images and databases among them, are copied through
+verbatim and each one is listed by name in the report. A file that cannot be read
+or decompressed is omitted from the export entirely and listed the same way; an
+earlier version copied such files through raw, which is precisely the wrong
+failure for a copy whose whole point is being safe to send.
 
 Two bugs found by checking the output rather than trusting it, both worth knowing
 about if you extend this. Compressed rotations were being copied through untouched,

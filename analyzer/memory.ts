@@ -6,9 +6,11 @@
  */
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { zstdDecompressSync } from "node:zlib";
 
 import { OffsetMap, isoUtc } from "./logutil.ts";
+import {
+  MAX_SNAPSHOT_DECOMPRESSED_BYTES, zstdDecompressAll, zstdDecompressSync,
+} from "./zstd.ts";
 
 export const SNAP_RE = /smemcap_(\d{8})_(\d{6})_/;
 export const PAGE_KB = 4; // AL324 uses 4k pages
@@ -302,9 +304,17 @@ function _memberData(raw: Uint8Array, m: TarMember): Uint8Array {
   return raw.subarray(m.start, Math.min(m.start + m.size, raw.length));
 }
 
-/** Return [meminfo map, {proc_name: rss_kb}]. */
-function _readSnapshot(path: string): [Map<string, number>, Map<string, number>] {
-  const raw = zstdDecompressSync(readFileSync(path));
+/** Return [meminfo map, {proc_name: rss_kb}].
+ *
+ * Decompression is bounded: a snapshot expanding past `maxBytes` throws from
+ * zstdDecompressAll, and the caller's per-snapshot catch turns that into the
+ * same skipped-and-counted outcome as any corrupt or unreadable snapshot.
+ */
+function _readSnapshot(
+  path: string,
+  maxBytes: number = MAX_SNAPSHOT_DECOMPRESSED_BYTES,
+): [Map<string, number>, Map<string, number>] {
+  const raw = zstdDecompressAll(readFileSync(path), maxBytes);
   let meminfo = new Map<string, number>();
   const procs = new Map<string, number>();
   const members = _tarMembers(raw);
@@ -383,10 +393,16 @@ function _fit(times: number[], values: number[]): [number, number, number] {
 /** Build memory series. Snapshot filenames carry naive local wall clock, so
  * `offsets` (shared with the log analysis) converts them to UTC - without it
  * the series would sit an hour off the reboot timeline across a DST change.
+ *
+ * `maxSnapshotBytes` bounds each snapshot's decompressed size; production
+ * callers use the default cap, and the parameter exists so tests can hit the
+ * cap without a real 1 GiB payload. An over-cap snapshot is skipped and
+ * counted in parse_errors, like any other unreadable snapshot.
  */
 export async function getMemoryTrends(
   root: string,
   offsets: OffsetMap | null = null,
+  maxSnapshotBytes: number = MAX_SNAPSHOT_DECOMPRESSED_BYTES,
 ): Promise<Record<string, any>> {
   // The Python version's zstandard dependency was optional; Bun's node:zlib
   // carries zstd, but a runtime without it degrades with the same soft error
@@ -419,7 +435,7 @@ export async function getMemoryTrends(
     const t = offsets !== null ? offsets.toUtc(naive) : naive;
     let meminfo: Map<string, number>, procs: Map<string, number>;
     try {
-      [meminfo, procs] = _readSnapshot(join(snapdir, name));
+      [meminfo, procs] = _readSnapshot(join(snapdir, name), maxSnapshotBytes);
     } catch {
       // unreadable file, corrupt zstd, corrupt tar, or a bad stat field
       errors += 1;
@@ -484,7 +500,7 @@ export async function getMemoryTrends(
     // (in truth this re-reads snaps[-1] whether or not it was the snapshot
     // that parsed - kept as-is for parity; fixed in a later commit)
     try {
-      const [mi] = _readSnapshot(join(snapdir, snaps[snaps.length - 1]!));
+      const [mi] = _readSnapshot(join(snapdir, snaps[snaps.length - 1]!), maxSnapshotBytes);
       memTotal = mi.get("MemTotal") ?? null;
     } catch {
       // leave mem_total null, exactly the silent `pass` this replaced

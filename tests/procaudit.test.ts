@@ -13,7 +13,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 
-import { auditProcesses } from "../analyzer/procaudit.ts";
+import {
+  MAX_SNAPSHOT_DECOMPRESSED_BYTES,
+  auditProcesses,
+  zstdDecompressAll,
+} from "../analyzer/procaudit.ts";
 
 const NUL = String.fromCharCode(0);
 
@@ -191,6 +195,9 @@ describe("healthy bundle (expect no flags)", () => {
   test("stock processes recognized", () => {
     expect(res.unrecognized).toBe(0);
   });
+  test("no snapshots reported skipped", () => {
+    expect(res.skipped_snapshots).toBe(0);
+  });
 });
 
 describe("compromised bundle (expect every rule to fire)", () => {
@@ -243,5 +250,102 @@ describe("compromised bundle (expect every rule to fire)", () => {
   }
   test("cron-invoked stock script not flagged as editing cron", () => {
     expect(flagsFor(res, "mem_snapshot").size).toBe(0);
+  });
+});
+
+describe("zstd decompression-bomb cap", () => {
+  // The cap parameter exists so these tests can inject a small budget; the
+  // exported constant is what production callers get by default.
+  test("production default is 1 GiB", () => {
+    expect(MAX_SNAPSHOT_DECOMPRESSED_BYTES).toBe(1024 ** 3);
+  });
+
+  test("a single frame expanding past the cap throws instead of buffering", () => {
+    // ~50 compressed bytes pledging 1 MB of output: a miniature bomb
+    const bomb = zstdCompressSync(Buffer.alloc(1_000_000));
+    expect(bomb.length).toBeLessThan(1024);
+    // The throw must be the decompressor's own maxOutputLength RangeError -
+    // proof the per-frame bound stopped it mid-stream. The running-total
+    // "snapshot cap" error here would mean the bomb was fully buffered first
+    // and only rejected afterwards.
+    let err: unknown;
+    try {
+      zstdDecompressAll(bomb, 64 * 1024);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(RangeError);
+    expect(String(err)).not.toMatch(/snapshot cap/);
+  });
+
+  test("a streaming bomb that pledges no content size is still bounded", () => {
+    // Hand-rolled zstd frame: no frame content size in the header, just RLE
+    // blocks each regenerating ~128 KB from 4 bytes. Any defence that trusts
+    // the header's pledge misses this shape entirely; only bounding the
+    // decompressor's actual output catches it.
+    const parts = [Buffer.alloc(6)];
+    parts[0]!.writeUInt32LE(0xfd2fb528, 0); // magic
+    parts[0]![4] = 0x00; // FHD: no content size, no single-segment
+    parts[0]![5] = 0x70; // window descriptor: 128 KB window
+    const blocks = 1000; // pledges ~128 MB from ~4 KB compressed
+    for (let i = 0; i < blocks; i++) {
+      const h = Buffer.alloc(4);
+      const bh = (i === blocks - 1 ? 1 : 0) | (1 << 1) | (0x1ffff << 3); // RLE
+      h[0] = bh & 0xff;
+      h[1] = (bh >> 8) & 0xff;
+      h[2] = (bh >> 16) & 0xff;
+      h[3] = 0x41; // the byte each block repeats
+      parts.push(h);
+    }
+    expect(() => zstdDecompressAll(Buffer.concat(parts), 64 * 1024))
+      .toThrow(RangeError);
+  });
+
+  test("frames accumulate against the cap even when each is under it", () => {
+    const frame = zstdCompressSync(Buffer.alloc(40_000, 7));
+    const twoFrames = Buffer.concat([frame, frame]);
+    // 79_999 lets the second frame decompress fully (40_000 <= remaining+1)
+    // so the overrun is caught by the running-total check itself
+    expect(() => zstdDecompressAll(twoFrames, 79_999))
+      .toThrow(/snapshot cap/);
+    // a budget the pair fits in exactly is not a bomb
+    expect(zstdDecompressAll(twoFrames, 80_000).length).toBe(80_000);
+  });
+
+  test("ordinary input is returned intact under the production default", () => {
+    const data = Buffer.from("MemTotal:        4040828 kB\n");
+    expect(zstdDecompressAll(zstdCompressSync(data)).equals(data)).toBe(true);
+  });
+});
+
+describe("snapshot whose decompression throws is skipped, never fatal", () => {
+  // The cap surfaces as a throw out of the snapshot's decompression - the
+  // same throw-site as corrupt zstd - so this pins the shared skip path:
+  // the audit finishes, and the bad snapshot is visible exactly the way
+  // every other unreadable snapshot is, as absent from snapshot_count.
+  let td: string;
+  let res: Record<string, any>;
+
+  beforeAll(async () => {
+    td = mkdtempSync(join(tmpdir(), "procaudit-skip-"));
+    const root = buildBundle(join(td, "skip"), false);
+    const snapdir = join(root, "system/var/log/mem_snapshot");
+    // a valid frame followed by garbage: decompression throws mid-file
+    const frame = zstdCompressSync(Buffer.from("not a tar, never reached"));
+    writeFileSync(join(snapdir, "smemcap_20260824_141701_regular.zst"),
+      Buffer.concat([frame, Buffer.from("trailing garbage, not a frame")]));
+    res = await auditProcesses(root);
+  });
+  afterAll(() => rmSync(td, { recursive: true, force: true }));
+
+  test("audit completes and counts only the readable snapshots", () => {
+    expect(res.snapshot_count).toBe(6);
+  });
+  test("the skip is reported, not silent", () => {
+    expect(res.skipped_snapshots).toBe(1);
+  });
+  test("results from the readable snapshots are unaffected", () => {
+    expect(res.flagged.length).toBe(0);
+    expect(res.total_processes).toBeGreaterThan(0);
   });
 });
