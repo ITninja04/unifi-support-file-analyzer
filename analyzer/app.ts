@@ -14,7 +14,9 @@ import * as bundle from "./bundle.ts";
 import { MAX_TAIL_LINES } from "./analysis.ts";
 import { runTask } from "./parallel.ts";
 
-const BASE = resolve(new URL(".", import.meta.url).pathname, "..");
+// import.meta.dir, not a file URL's pathname, which is "/D:/a/..." on
+// Windows and resolves to a doubled drive letter (see bundle.ts).
+const BASE = resolve(import.meta.dir, "..");
 const STATIC = join(BASE, "static");
 
 // Revealed scans hold real secrets, so they are kept in memory for the life

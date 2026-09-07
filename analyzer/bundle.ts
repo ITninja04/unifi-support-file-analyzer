@@ -3,10 +3,13 @@ import {
   existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as tar from "tar";
 
-const PROJECT = resolve(dirname(new URL(import.meta.url).pathname), "..");
+// import.meta.dir, not new URL(...).pathname: a file URL's pathname is
+// "/D:/a/..." on Windows, and resolve() on that doubles the drive letter
+// into "D:\D:\a\..." — every data/ path breaks. Caught by CI's Windows leg.
+const PROJECT = resolve(import.meta.dir, "..");
 export const DATA_DIR = join(PROJECT, "data");
 export const BUNDLES_DIR = join(DATA_DIR, "bundles");
 export const UPLOADS_DIR = join(DATA_DIR, "uploads");

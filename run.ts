@@ -11,12 +11,14 @@
  * `bun install`, so starting is just starting.
  */
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 import { extractBundle } from "./analyzer/bundle.ts";
 import { createServer } from "./analyzer/app.ts";
 
-const HERE = dirname(new URL(import.meta.url).pathname);
+// import.meta.dir, not a file URL's pathname, which is "/D:/a/..." on
+// Windows and resolves to a doubled drive letter (see analyzer/bundle.ts).
+const HERE = import.meta.dir;
 const PORT = Number(process.env.PORT || "8077");
 const URL_ = `http://127.0.0.1:${PORT}`;
 
