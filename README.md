@@ -13,7 +13,8 @@ Ubiquiti tool and has no connection to Ubiquiti.
 > ### About how this was built
 >
 > This tool was written by prompting an AI, in conversation, rather than typed
-> line by line. That is worth saying plainly, for two reasons.
+> line by line, first in Python and later ported module-by-module to
+> TypeScript on Bun. That is worth saying plainly, for two reasons.
 >
 > The first is transparency. You should know what you are running and judge it
 > accordingly. Every analysis states the evidence it rests on and the limits of
@@ -98,36 +99,37 @@ the memory snapshots cover three days while the kernel log covers eight months.
 
 ## Installing and running it
 
-You need [Python 3.9 or newer](https://www.python.org/downloads/). Nothing else.
-The first run creates its own isolated environment and installs what it needs.
+You need [Bun](https://bun.com) 1.1 or newer. Nothing else — dependencies are
+installed on the first run.
 
 <details>
 <summary><b>Windows</b></summary>
 
-Install Python from [python.org](https://www.python.org/downloads/windows/) and
-tick **"Add python.exe to PATH"** during setup. Then, in PowerShell:
+In PowerShell:
 
 ```powershell
+powershell -c "irm bun.com/install.ps1 | iex"
 git clone https://github.com/Inch-high/unifi-support-file-analyzer.git
 cd unifi-support-file-analyzer
-python run.py
+bun install
+bun run.ts
 ```
 
 Or download the project as a ZIP, unzip it, and double-click `run.bat`.
-
-If Windows says `python` is not recognised, try `py run.py`.
 
 </details>
 
 <details>
 <summary><b>macOS</b></summary>
 
-macOS includes Python 3. In Terminal:
+In Terminal:
 
 ```bash
+curl -fsSL https://bun.com/install | bash
 git clone https://github.com/Inch-high/unifi-support-file-analyzer.git
 cd unifi-support-file-analyzer
-python3 run.py
+bun install
+bun run.ts
 ```
 
 If macOS asks you to install developer tools the first time you run `git`,
@@ -139,17 +141,15 @@ using git.
 <details>
 <summary><b>Linux</b></summary>
 
-Most distributions ship Python 3. On Debian or Ubuntu you may need the
-virtual-environment package first:
-
 ```bash
-sudo apt install python3 python3-venv git
+curl -fsSL https://bun.com/install | bash
 git clone https://github.com/Inch-high/unifi-support-file-analyzer.git
 cd unifi-support-file-analyzer
-python3 run.py
+bun install
+bun run.ts
 ```
 
-On Fedora: `sudo dnf install python3 git`. On Arch: `sudo pacman -S python git`.
+`./run.sh` does the install-and-start in one step.
 
 </details>
 
@@ -158,7 +158,7 @@ page, or put it in the project folder before starting and it will be picked up.
 You can also pass one directly:
 
 ```bash
-python run.py ~/Downloads/support-XXXX-1234567890.tgz
+bun run.ts ~/Downloads/support-XXXX-1234567890.tgz
 ```
 
 Extracted files and cached analysis live in `data/`, which is excluded from git.
@@ -219,7 +219,7 @@ quad-core machine expect roughly three times slower than on a twelve-core one.
 Set `ANALYZER_WORKERS` to override the count:
 
 ```bash
-ANALYZER_WORKERS=4 python run.py
+ANALYZER_WORKERS=4 bun run.ts
 ```
 
 **Disk speed.** A support file is a few hundred megabytes once unpacked, spread
@@ -236,7 +236,9 @@ pays it again.
 For reference, on an 18-core desktop with an SSD: full analysis 12.7 seconds,
 privacy scan 13 seconds. The same work took 61 and 124 seconds before the
 analysis ran across cores, and one algorithmic fix in the memory-cleanup log
-reader accounted for 40 of that first 61.
+reader accounted for 40 of that first 61. (Those numbers were measured on the
+original Python implementation; the TypeScript port spreads work across cores
+the same way, but has not been benchmarked on that machine.)
 
 ## Reading it correctly
 
@@ -304,18 +306,14 @@ Findings are prompts to investigate, never verdicts. On an appliance the likelie
 cause of an unrecognized process is a firmware change or something you installed
 yourself.
 
-`tests/test_procaudit.py` builds synthetic snapshots containing a miner in `/tmp`, a
+`tests/procaudit.test.ts` builds synthetic snapshots containing a miner in `/tmp`, a
 deleted binary, a kernel-thread impersonator, a reverse shell, an injected library and
 a mapping-less resident process, then asserts each rule fires and that legitimate
 processes stay clean. A detector that reports nothing on a healthy bundle is
-indistinguishable from a broken one, so run this after changing any rule:
+indistinguishable from a broken one, so run the suites after changing any rule:
 
 ```bash
-.venv/bin/python tests/test_procaudit.py
-.venv/bin/python tests/test_tamper.py
-.venv/bin/python tests/test_pii.py
-.venv/bin/python tests/test_lan.py
-.venv/bin/python tests/test_sanitise.py
+bun test
 ```
 
 **Sharing a support file leaks more than diagnostics.** The Privacy tab exists
@@ -347,7 +345,7 @@ lesser number.
 
 The scanner masks every value it reports (`password = hu*********et (13 chars)`,
 `203.0.x.x`). It says *where* secrets are, never what they are: a report you had to
-handle as carefully as the file it describes would be no help. `tests/test_pii.py`
+handle as carefully as the file it describes would be no help. `tests/pii.test.ts`
 asserts that no raw secret, email or WAN address appears anywhere in a full report.
 
 Calibrating it against a real bundle removed four classes of false positive that
@@ -373,16 +371,38 @@ character, and only an isolated discontinuity is reported.
 address became XXXXXX the file would be safe and useless, because following one
 device through a log is most of what diagnosis is. Each distinct value instead gets
 its own stand-in, reused everywhere it appears, drawn from ranges standards bodies
-reserve for documentation (RFC 5737 for addresses, RFC 7042 for hardware addresses,
-`.invalid` for names) so nothing can be mistaken for real or routed to. Passwords,
-keys and tokens are simply removed, since correlating one occurrence of a password
-with another has no value. Private addresses such as 10.x and 192.168.x are left
-alone: they reveal nothing and the logs stop making sense without them.
+reserve for documentation (RFC 5737 for IPv4 addresses, RFC 3849's 2001:db8::/32
+for IPv6, RFC 7042's 00:00:5e:00:53:00–ff block for the first 256 hardware
+addresses, with larger networks overflowing into locally-administered
+06:00:53:xx:xx:xx, which no factory-assigned interface can carry, and `.invalid`
+for names) so nothing can be mistaken for real or routed to. Public IPv6 addresses
+get the same treatment as IPv4, in both the scan and the export; the pattern is
+deliberately strict about shape, because a log is made of colon-separated text and
+a loose one swallows hardware addresses and timestamps. Domains are replaced at
+their registrable part, and a shared list of two-level public suffixes means
+`news.bbc.co.uk` gives up `bbc.co.uk` rather than shipping the organisation name
+under a replaced `co.uk`. Passwords, keys and tokens are simply removed, since
+correlating one occurrence of a password with another has no value. Private
+addresses such as 10.x and 192.168.x are left alone: they reveal nothing and the
+logs stop making sense without them.
 
 The mapping is built in one pass before anything is rewritten. Letting each worker
 invent its own stand-ins would break the guarantee that matters, one real value
 appearing as one stand-in everywhere, and would let two real values collide onto one
 stand-in, silently merging two machines into one.
+
+File and directory names go through the same table as the contents. UniFi names
+per-device directories after the hardware address, usually with dashes, and a
+cleaned log sitting under a directory that still spells out the real address would
+undo the work; known addresses are replaced in names whatever their spelling
+(colons, dashes, bare hex, either case), and every rename is listed in the report.
+
+Not everything can be cleaned, and the report says so rather than implying
+otherwise. Binary members, images and databases among them, are copied through
+verbatim and each one is listed by name in the report. A file that cannot be read
+or decompressed is omitted from the export entirely and listed the same way; an
+earlier version copied such files through raw, which is precisely the wrong
+failure for a copy whose whole point is being safe to send.
 
 Two bugs found by checking the output rather than trusting it, both worth knowing
 about if you extend this. Compressed rotations were being copied through untouched,
@@ -426,25 +446,27 @@ shifts intervals by an hour and can reorder events.
 
 ```
 analyzer/
-  app.py        FastAPI server and JSON API
-  bundle.py     extraction, workspace, analysis cache
-  logutil.py    compressed-log reading, timestamp/timezone normalization
-  overview.py   hardware, firmware, storage, SMART
-  boots.py      boot history and clean/unclean classification
-  coverage.py   retention span of every log family
-  cpu.py        per-process CPU reconstruction and loop detection
-  gclog.py      Java GC log parsing and death-spiral detection, all runs
-  memory.py     snapshot parsing and trend fitting
-  pii.py        privacy scan: secrets and personal data, masked
-  forensics.py  what preceded each restart, and how restarts group
-  lan.py        devices behind the gateway and what they were talking to
-  sanitise.py   writes a cleaned copy of a support file
-  compare.py    two captures measured against each other
-  parallel.py   spreads per-file work across processor cores
-  procaudit.py  process audit: anything outside the UniFi stack
-  tamper.py     log-integrity checks (content-based, not mtime)
-  logscan.py    failure-signature scan with noise filtering
-  findings.py   ranked diagnostics
+  app.ts        Bun.serve HTTP server and JSON API
+  analysis.ts   the full-analysis pipeline, run off the event loop
+  bundle.ts     extraction, workspace, analysis cache
+  logutil.ts    compressed-log reading, timestamp/timezone normalization
+  overview.ts   hardware, firmware, storage, SMART
+  boots.ts      boot history and clean/unclean classification
+  coverage.ts   retention span of every log family
+  cpu.ts        per-process CPU reconstruction and loop detection
+  gclog.ts      Java GC log parsing and death-spiral detection, all runs
+  memory.ts     snapshot parsing and trend fitting
+  pii.ts        privacy scan: secrets and personal data, masked
+  forensics.ts  what preceded each restart, and how restarts group
+  lan.ts        devices behind the gateway and what they were talking to
+  sanitise.ts   writes a cleaned copy of a support file
+  compare.ts    two captures measured against each other
+  parallel.ts   spreads per-file work across processor cores (Workers)
+  worker.ts     worker entry point; tasks.ts is the registry it dispatches from
+  procaudit.ts  process audit: anything outside the UniFi stack
+  tamper.ts     log-integrity checks (content-based, not mtime)
+  logscan.ts    failure-signature scan with noise filtering
+  findings.ts   ranked diagnostics
 static/         single-page UI (vendored Chart.js, no CDN)
 docs/           screenshots used by this README
 tests/          synthetic-compromise tests for the process audit
@@ -452,7 +474,7 @@ tests/          synthetic-compromise tests for the process audit
 
 ## Adding a signature
 
-Log patterns live in `analyzer/logscan.py` as
+Log patterns live in `analyzer/logscan.ts` as
 `(key, severity, regex, exclusion_regex, title)`. The exclusion regex is what keeps a
 pattern honest, `thermal` matches the harmless `Thermal Sensor Loaded` printed at every
 boot, and `watchdog` matches the `watchdog did not stop!` of every clean shutdown. Add

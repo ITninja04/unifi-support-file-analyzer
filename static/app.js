@@ -1000,6 +1000,9 @@ function sanitiseBlock() {
         try {
           const kept = Object.entries(state.sanitiseKeep || {})
             .filter(([, v]) => v).map(([k]) => k);
+          // One checkbox, one user concept: keeping "public addresses"
+          // keeps the IPv6 ones too.
+          if (kept.includes('public_ip')) kept.push('public_ipv6');
           state.sanitise = await api(
             `/api/bundle/${encodeURIComponent(state.bid)}/sanitise`,
             { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1024,11 +1027,32 @@ function sanitiseBlock() {
       el('h4', {}, el('span', { className: 'badge info' }, 'ready'),
         'Cleaned copy created'),
       el('p', {}, `${s.files} files processed, ${s.rewritten} of them rewritten. ` +
-        `Replaced ${r.public_ip || 0} public addresses, ` +
-        `${r.mac_address || 0} hardware addresses, ${r.email || 0} email ` +
-        `addresses and ${r.domain || 0} domains, each with a consistent ` +
-        `stand-in.` +
+        `Replaced ${r.public_ip || 0} public IPv4 and ${r.public_ipv6 || 0} ` +
+        `IPv6 addresses, ${r.mac_address || 0} hardware addresses, ` +
+        `${r.email || 0} email addresses and ${r.domain || 0} domains, each ` +
+        `with a consistent stand-in.` +
         (s.kept?.length ? ` Left untouched at your request: ${s.kept.join(', ')}.` : '')),
+      // The report's honesty rows: what the cleaning step could NOT rewrite.
+      // Saying "cleaned" while binaries rode through verbatim was one of the
+      // audit findings against the original; the counts keep the claim honest.
+      (s.copied_verbatim?.length || s.unreadable_count || s.renamed_paths?.length)
+        ? el('p', { className: 'small muted' },
+            (s.copied_verbatim?.length
+              ? `${s.copied_verbatim.length} binary files (databases, images, ` +
+                `snapshots) were copied through unchanged and are listed in the ` +
+                `report - check them before sending if they may hold personal data. `
+              : '') +
+            (s.unreadable_count
+              ? `${s.unreadable_count} unreadable file` +
+                `${s.unreadable_count === 1 ? ' was' : 's were'} omitted rather ` +
+                `than copied raw. `
+              : '') +
+            (s.renamed_paths?.length
+              ? `${s.renamed_paths.length} file or folder name` +
+                `${s.renamed_paths.length === 1 ? '' : 's'} carrying a real ` +
+                `identifier ${s.renamed_paths.length === 1 ? 'was' : 'were'} renamed.`
+              : ''))
+        : '',
       el('p', { className: 'small muted' },
         'Check it before sending. The Privacy tab can be pointed at the cleaned ' +
         'copy by loading it as a support file of its own.'),

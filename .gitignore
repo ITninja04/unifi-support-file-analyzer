@@ -8,7 +8,5 @@ support-*/
 # The published screenshots are made from cleaned data and are kept:
 !docs/screenshots/
 
-.venv/
-__pycache__/
-*.pyc
+node_modules/
 .DS_Store
